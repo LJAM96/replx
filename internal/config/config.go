@@ -87,6 +87,19 @@ type Config struct {
 	TraceRetentionDays    int
 	PlaybackRetentionDays int
 	AuditRetentionDays    int
+	// Marker enrichment (ADR 002). Default off. The POC fields below
+	// hold one manually verified overlay for a single rating key;
+	// provider-backed matching is a later, separately gated milestone.
+	MarkersMode            string
+	MarkersMaxBodyBytes    int
+	MarkersPOCRatingKey    string
+	MarkersPOCIntroStartMS int
+	MarkersPOCIntroEndMS   int
+	// MarkersPOCCreditsFinal mirrors the native final flag: set it only
+	// when the verified credits run to the end of the file.
+	MarkersPOCCreditsStartMS int
+	MarkersPOCCreditsEndMS   int
+	MarkersPOCCreditsFinal   bool
 }
 
 func getenv(key, def string) string {
@@ -149,6 +162,17 @@ func Load() (Config, error) {
 	if cfg.CacheMaxGB < 0 || cfg.DiagnosticsMaxGB < 0 {
 		return Config{}, fmt.Errorf("cache/diagnostics budgets must not be negative")
 	}
+	cfg.MarkersMode = strings.ToLower(strings.TrimSpace(getenv("REPLX_EDGE_MARKERS_MODE", "off")))
+	if cfg.MarkersMode == "" {
+		cfg.MarkersMode = "off"
+	}
+	cfg.MarkersMaxBodyBytes = intEnv("REPLX_EDGE_MARKERS_MAX_BODY_BYTES", 8388608)
+	cfg.MarkersPOCRatingKey = getenv("REPLX_EDGE_MARKERS_POC_RATING_KEY", "")
+	cfg.MarkersPOCIntroStartMS = intEnv("REPLX_EDGE_MARKERS_POC_INTRO_START_MS", 0)
+	cfg.MarkersPOCIntroEndMS = intEnv("REPLX_EDGE_MARKERS_POC_INTRO_END_MS", 0)
+	cfg.MarkersPOCCreditsStartMS = intEnv("REPLX_EDGE_MARKERS_POC_CREDITS_START_MS", 0)
+	cfg.MarkersPOCCreditsEndMS = intEnv("REPLX_EDGE_MARKERS_POC_CREDITS_END_MS", 0)
+	cfg.MarkersPOCCreditsFinal = strings.EqualFold(getenv("REPLX_EDGE_MARKERS_POC_CREDITS_FINAL", "false"), "true")
 	cfg.TraceRetentionDays = intEnv("REPLX_EDGE_TRACE_RETENTION_DAYS", 7)
 	cfg.PlaybackRetentionDays = intEnv("REPLX_EDGE_PLAYBACK_RETENTION_DAYS", 30)
 	cfg.AuditRetentionDays = intEnv("REPLX_EDGE_AUDIT_RETENTION_DAYS", 180)
@@ -203,6 +227,16 @@ func (c Config) Validate() error {
 	case "", "disable", "allow", "prefer", "require", "verify-ca", "verify-full":
 	default:
 		return fmt.Errorf("POSTGRES_SSLMODE must be disable, allow, prefer, require, verify-ca or verify-full")
+	}
+	// Empty mode and zero cap are the unset defaults (off / 8 MiB):
+	// Load always fills them, struct literals may omit them.
+	switch c.MarkersMode {
+	case "", "off", "audit", "active":
+	default:
+		return fmt.Errorf("REPLX_EDGE_MARKERS_MODE must be off, audit or active")
+	}
+	if c.MarkersMaxBodyBytes < 0 || c.MarkersMaxBodyBytes > 8388608 {
+		return fmt.Errorf("REPLX_EDGE_MARKERS_MAX_BODY_BYTES must be between 0 and 8388608")
 	}
 	return nil
 }

@@ -39,6 +39,12 @@
 | `REPLX_EDGE_VALKEY_ADDR` | No | Valkey `host:port` (`valkey:6379`); down degrades cache, never readiness |
 | `REPLX_EDGE_PLEXTV_URL` | No | plex.tv API root override (tests only; default `https://plex.tv`) |
 | `REPLX_EDGE_SPIKE_ROUTING` | No | P0 spike 307 media redirects (`false` = fail-closed 403) |
+| `REPLX_EDGE_MARKERS_MODE` | No | ADR 002 marker POC: `off` (default), `audit` (log decisions, never rewrite) or `active` (rewrite eligible metadata). Unknown values fail startup. See `docs/marker_enrichment_poc.md` |
+| `REPLX_EDGE_MARKERS_MAX_BODY_BYTES` | No | Max decoded metadata body considered for marker overlay (default `8388608`, max `8388608`); larger bodies stream untouched |
+| `REPLX_EDGE_MARKERS_POC_RATING_KEY` | POC only | Single rating key the hardcoded overlay applies to |
+| `REPLX_EDGE_MARKERS_POC_INTRO_START_MS` / `..._INTRO_END_MS` | POC only | Manually verified intro interval in ms (`0` start and end disables the intro candidate) |
+| `REPLX_EDGE_MARKERS_POC_CREDITS_START_MS` / `..._CREDITS_END_MS` | POC only | Manually verified credits interval in ms |
+| `REPLX_EDGE_MARKERS_POC_CREDITS_FINAL` | POC only | Set `true` only when the verified credits run to the end of the file (native `final="1"`) |
 
 ## Removed ambiguous variable
 

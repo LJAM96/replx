@@ -146,3 +146,70 @@ func TestSecretRequiresGeneratedMaterial(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkersConfigDefaultsOff(t *testing.T) {
+	t.Setenv("REPLX_EDGE_SECRET_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	t.Setenv("REPLX_EDGE_PUBLIC_URL", "https://plex.example.com")
+	t.Setenv("REPLX_EDGE_INGRESS_MODE", "direct")
+	t.Setenv("REPLX_EDGE_MARKERS_MODE", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MarkersMode != "off" || cfg.MarkersMaxBodyBytes != 8388608 {
+		t.Fatalf("defaults: mode=%q maxBody=%d", cfg.MarkersMode, cfg.MarkersMaxBodyBytes)
+	}
+}
+
+func TestMarkersConfigReadsPOCEnv(t *testing.T) {
+	t.Setenv("REPLX_EDGE_SECRET_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	t.Setenv("REPLX_EDGE_PUBLIC_URL", "https://plex.example.com")
+	t.Setenv("REPLX_EDGE_INGRESS_MODE", "direct")
+	t.Setenv("REPLX_EDGE_MARKERS_MODE", "ACTIVE")
+	t.Setenv("REPLX_EDGE_MARKERS_MAX_BODY_BYTES", "4096")
+	t.Setenv("REPLX_EDGE_MARKERS_POC_RATING_KEY", "42")
+	t.Setenv("REPLX_EDGE_MARKERS_POC_INTRO_START_MS", "1000")
+	t.Setenv("REPLX_EDGE_MARKERS_POC_INTRO_END_MS", "61000")
+	t.Setenv("REPLX_EDGE_MARKERS_POC_CREDITS_START_MS", "3500000")
+	t.Setenv("REPLX_EDGE_MARKERS_POC_CREDITS_END_MS", "3599000")
+	t.Setenv("REPLX_EDGE_MARKERS_POC_CREDITS_FINAL", "true")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MarkersMode != "active" || cfg.MarkersMaxBodyBytes != 4096 ||
+		cfg.MarkersPOCRatingKey != "42" || cfg.MarkersPOCIntroStartMS != 1000 ||
+		cfg.MarkersPOCIntroEndMS != 61000 || cfg.MarkersPOCCreditsStartMS != 3500000 ||
+		cfg.MarkersPOCCreditsEndMS != 3599000 || !cfg.MarkersPOCCreditsFinal {
+		t.Fatalf("poc env not read: %+v", cfg)
+	}
+}
+
+func TestMarkersValidateRejectsBadModeAndCap(t *testing.T) {
+	base := Config{
+		SecretKey:           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		PublicURL:           "https://plex.example.com",
+		IngressMode:         "direct",
+		AdminBind:           "127.0.0.1",
+		AdminPublishBind:    "127.0.0.1",
+		MarkersMaxBodyBytes: 8388608,
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("valid base rejected: %v", err)
+	}
+	bad := base
+	bad.MarkersMode = "rewrite-everything"
+	if err := bad.Validate(); err == nil {
+		t.Error("unknown markers mode must be rejected")
+	}
+	bad = base
+	bad.MarkersMaxBodyBytes = 8388609
+	if err := bad.Validate(); err == nil {
+		t.Error("cap above 8 MiB must be rejected")
+	}
+	bad = base
+	bad.MarkersMaxBodyBytes = -1
+	if err := bad.Validate(); err == nil {
+		t.Error("negative cap must be rejected")
+	}
+}

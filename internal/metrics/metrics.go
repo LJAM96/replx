@@ -25,4 +25,5 @@ const (
 	SyncErrorsTotal              = "replx_edge_sync_errors_total"
 	EventstreamConnected         = "replx_edge_eventstream_connected"
 	DiagnosticsActive            = "replx_edge_diagnostics_active"
+	MarkerOutcomesTotal          = "replx_edge_marker_outcomes_total"
 )

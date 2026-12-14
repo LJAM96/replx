@@ -39,6 +39,7 @@ import (
 	"github.com/LJAM96/replx/internal/health"
 	"github.com/LJAM96/replx/internal/identity"
 	"github.com/LJAM96/replx/internal/logging"
+	"github.com/LJAM96/replx/internal/markers"
 	"github.com/LJAM96/replx/internal/metrics"
 	"github.com/LJAM96/replx/internal/onboarding"
 	"github.com/LJAM96/replx/internal/playback"
@@ -278,6 +279,20 @@ func runServe() error {
 	if spikeStore != nil {
 		spikeStore.PartPolicy = playbackEngine.EnforcePart
 	}
+	// ADR 002 marker POC (M1): hardcoded single-item overlay, off by
+	// default. Audit mode logs would-enrich decisions without rewriting;
+	// active rewrites eligible metadata until the POC validates in a
+	// real client. Kill switch: REPLX_EDGE_MARKERS_MODE=off + restart.
+	var markerEnricher proxy.MarkerEnricher
+	if cfg.MarkersMode != markers.ModeOff {
+		src := markers.StaticOverlay(cfg.MarkersPOCRatingKey,
+			int64(cfg.MarkersPOCIntroStartMS), int64(cfg.MarkersPOCIntroEndMS),
+			int64(cfg.MarkersPOCCreditsStartMS), int64(cfg.MarkersPOCCreditsEndMS),
+			cfg.MarkersPOCCreditsFinal)
+		markerEnricher = markers.NewService(src, cfg.MarkersMode)
+		logger.Log(logging.Entry{Level: "warn", Component: "markers",
+			Fields: map[string]any{"event": "markers_mode_enabled", "mode": cfg.MarkersMode}})
+	}
 	proxyHandler, err := proxy.New(proxy.Options{
 		OriginBase:  cfg.OriginInternalURL,
 		IngressMode: cfg.IngressMode,
@@ -301,7 +316,9 @@ func runServe() error {
 			}
 			return ""
 		}(),
-		SearchDB: db.Raw(),
+		SearchDB:            db.Raw(),
+		Markers:             markerEnricher,
+		MarkersMaxBodyBytes: cfg.MarkersMaxBodyBytes,
 	})
 	if err != nil {
 		return err
