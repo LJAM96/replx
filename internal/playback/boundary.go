@@ -203,6 +203,91 @@ func (e *Engine) lookupPart(ctx context.Context, partPlexID string) (variantSour
 	return v, ratingKey, true
 }
 
+// enforceManifestStateless reconstructs policy for a manifest request
+// with no tracked decision session. Current Plex Web starts universal
+// transcodes without a prior decision call, so sessionless manifests
+// are the norm for that client, not an attack signal. The fallback
+// applies the same policy evaluation as enforceStateless (user, client,
+// resolved variant, explicit-transcode permission) to the part the
+// request itself names: anything unresolvable or ineligible still
+// fails closed. What it cannot do is bind to a negotiated selection —
+// session-tracked manifests keep the strict binding below, and a
+// request naming a different part than its session selected is still
+// substituted or denied there.
+func (e *Engine) enforceManifestStateless(r *http.Request) (string, bool, string) {
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	q := r.URL.Query()
+	// Malformed mediaIndex fails closed, mirroring the session path.
+	n := 0
+	if mi := q.Get("mediaIndex"); mi != "" {
+		parsed, err := strconv.Atoi(mi)
+		if err != nil || parsed < 0 {
+			return "", true, policy.OriginMismatch
+		}
+		n = parsed
+	}
+	partID := PartIDFromPath(q.Get("path"))
+	if partID == "" {
+		partID = PartIDFromPath(q.Get("key"))
+	}
+	token := trace.ExtractToken(r)
+	if token == "" || partID == "" {
+		return "", true, DecisionRequired
+	}
+	variant, ratingKey, ok := e.lookupPart(ctx, partID)
+	if !ok {
+		e.logDecision("", "", "", "manifest_stateless_deny", map[string]any{
+			"reason": "unresolvable part",
+		})
+		return "", true, DecisionRequired
+	}
+	if n != variant.MediaIndex {
+		return "", true, policy.OriginMismatch
+	}
+	if reqRating := q.Get("ratingKey"); reqRating != "" && reqRating != ratingKey {
+		return "", true, policy.OriginMismatch
+	}
+	var identityID, clientUUID string
+	if e.Identity != nil {
+		res := e.Identity.Resolve(ctx, trace.Fingerprint(e.Secret, token), token,
+			identity.FromTrace(trace.ExtractClient(r)))
+		identityID, clientUUID = res.IdentityID, res.ClientID
+	}
+	load := e.LoadPolicy
+	if load == nil {
+		load = DefaultPolicyLoader(e.DB)
+	}
+	pol, scope, err := load(ctx, strOrNil(identityID), strOrNil(clientUUID))
+	if err != nil {
+		e.logDecision("", ratingKey, "", "manifest_stateless_deny", map[string]any{
+			"reason": "policy unavailable",
+		})
+		return "", true, DecisionRequired
+	}
+	// Explicit transcode (directPlay=0&directStream=0) under a
+	// transcode-denying policy fails closed, as in the session path.
+	// Variant Playability is unknown here, so Evaluate alone would
+	// not apply the transcode rule.
+	if q.Get("directPlay") == "0" && q.Get("directStream") == "0" &&
+		pol.AllowTranscode.Normalize() == policy.Deny {
+		e.logDecision("", ratingKey, "", "manifest_stateless_deny", map[string]any{
+			"reason": "transcode forbidden",
+		})
+		return "", true, "POLICY_TRANSCODE_FORBIDDEN"
+	}
+	if _, err := policy.Evaluate(pol, scope, []policy.Variant{variant.toPolicy()}); err != nil {
+		e.logDecision("", ratingKey, "", "manifest_stateless_deny", map[string]any{
+			"reason": "stateless ineligible",
+		})
+		return "", true, DecisionRequired
+	}
+	e.logDecision("", ratingKey, "", "manifest_stateless_allow", map[string]any{
+		"index": variant.MediaIndex,
+	})
+	return "", false, ""
+}
+
 // enforceManifest guards the manifest boundary against clients that retry
 // around the negotiated decision. Every source-defining parameter is bound
 // to the recorded selection:
@@ -215,17 +300,18 @@ func (e *Engine) lookupPart(ctx context.Context, partPlexID string) (variantSour
 //     mediaIndex defaults to the PMS default of 0, and a stored index
 //     below 0 (unreconstructable selection) denies.
 //
-// Anything else fails closed: manifests only exist after a decision the
-// engine tracked.
+// Anything else fails closed. Sessionless manifests take the
+// stateless reconstruction in enforceManifestStateless instead.
 func (e *Engine) enforceManifest(r *http.Request, sessionID string) (string, bool, string) {
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 	sess, ok, err := e.Store.FindActive(ctx, sessionID)
 	if err != nil || !ok {
-		// No negotiable session: manifests only exist after a decision
-		// the engine would have tracked, so PMS itself would fail this
-		// too. Deny explicitly rather than allow an untracked transcode.
-		return "", true, DecisionRequired
+		// No tracked session (decision-skipping client, evicted or
+		// expired state): reconstruct policy statelessly from the
+		// request's own part and parameters. Unresolvable or
+		// ineligible requests still fail closed there.
+		return e.enforceManifestStateless(r)
 	}
 	if deny, reason := e.checkSessionBinding(r, sess); deny {
 		return "", true, reason

@@ -11,6 +11,8 @@ import (
 
 	"github.com/LJAM96/replx/internal/metrics"
 	"github.com/LJAM96/replx/internal/policy"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func intp(n int) *int { return &n }
@@ -233,13 +235,94 @@ func TestManifestBoundary(t *testing.T) {
 	if _, deny, _ := e2.EnforcePart(r2, "", "sess-m"); deny {
 		t.Fatal("direct-stream manifest must pass")
 	}
-	// No session: manifests only exist after a tracked decision, so
-	// PMS itself would fail this too. Explicit deny, never allow.
+	// No session and no token/index to reconstruct from: stateless
+	// reconstruction cannot prove eligibility, so it fails closed.
 	e3 := &Engine{Store: NewMemoryStore()}
 	r3 := httptest.NewRequest(http.MethodGet,
 		"/video/:/transcode/universal/start.mpd?session=ghost&directPlay=0&directStream=0", nil)
 	if _, deny, reason := e3.EnforcePart(r3, "", "ghost"); !deny || reason != DecisionRequired {
 		t.Fatalf("sessionless manifest must fail closed: %v %q", deny, reason)
+	}
+}
+
+// fakeRow is a one-row pgx.Row stub for lookupPart tests.
+type fakeRow struct{ vals []any }
+
+func (r fakeRow) Scan(dest ...any) error {
+	for i, d := range dest {
+		if i >= len(r.vals) {
+			return fmt.Errorf("fakeRow: missing column %d", i)
+		}
+		switch p := d.(type) {
+		case *int:
+			*p = r.vals[i].(int)
+		case *string:
+			*p = r.vals[i].(string)
+		case **int:
+			if r.vals[i] == nil {
+				*p = nil
+			} else {
+				v := r.vals[i].(int)
+				*p = &v
+			}
+		default:
+			return fmt.Errorf("fakeRow: unsupported dest %T", d)
+		}
+	}
+	return nil
+}
+
+type fakeDBTX struct{ row pgx.Row }
+
+func (f fakeDBTX) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
+func (f fakeDBTX) Query(context.Context, string, ...any) (pgx.Rows, error) { return nil, nil }
+func (f fakeDBTX) QueryRow(context.Context, string, ...any) pgx.Row        { return f.row }
+func (f fakeDBTX) Begin(context.Context) (pgx.Tx, error)                   { return nil, nil }
+
+// TestManifestStatelessFallback: current Plex Web starts transcodes
+// without a prior decision call. A sessionless manifest that names an
+// eligible part under an allowing policy passes statelessly; the
+// transcode-deny policy, index drift, missing part and missing token
+// still fail closed.
+func TestManifestStatelessFallback(t *testing.T) {
+	pol := policy.Defaults()
+	e := &Engine{
+		DB: fakeDBTX{row: fakeRow{vals: []any{
+			1, "32", 1920, 1080, 15000, "SDR", "h264", 2,
+			"variant-uuid", "part-uuid", "302", "/library/parts/302/file.mp4", "999",
+		}}},
+		Store: NewMemoryStore(),
+		LoadPolicy: func(context.Context, *string, *string) (policy.Policy, string, error) {
+			return pol, "GLOBAL", nil
+		},
+	}
+	mk := func(query string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet,
+			"/video/:/transcode/universal/start.m3u8?"+query, nil)
+		r.Header.Set("X-Plex-Token", "tok")
+		return r
+	}
+	eligible := "session=ghost&path=/library/parts/302/file.mp4&mediaIndex=1&directPlay=0&directStream=0"
+	if _, deny, reason := e.EnforcePart(mk(eligible), "", "ghost"); deny {
+		t.Fatalf("eligible stateless manifest must pass: %q", reason)
+	}
+	pol.AllowTranscode = policy.Deny
+	if _, deny, reason := e.EnforcePart(mk(eligible), "", "ghost"); !deny || reason != "POLICY_TRANSCODE_FORBIDDEN" {
+		t.Fatalf("explicit transcode under deny policy must fail closed: %v %q", deny, reason)
+	}
+	pol.AllowTranscode = policy.Allow
+	if _, deny, reason := e.EnforcePart(mk("session=ghost&path=/library/parts/302/file.mp4&mediaIndex=0"), "", "ghost"); !deny || reason != policy.OriginMismatch {
+		t.Fatalf("index drift must fail closed: %v %q", deny, reason)
+	}
+	if _, deny, reason := e.EnforcePart(mk("session=ghost&mediaIndex=1"), "", "ghost"); !deny || reason != DecisionRequired {
+		t.Fatalf("manifest without resolvable part must fail closed: %v %q", deny, reason)
+	}
+	noTok := httptest.NewRequest(http.MethodGet,
+		"/video/:/transcode/universal/start.m3u8?"+eligible, nil)
+	if _, deny, reason := e.EnforcePart(noTok, "", "ghost"); !deny || reason != DecisionRequired {
+		t.Fatalf("tokenless manifest must fail closed: %v %q", deny, reason)
 	}
 }
 
