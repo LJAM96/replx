@@ -155,6 +155,11 @@ The files under `docs/` and `deploy/` are canonical source documents.
 | `docs/bounded_cache_implementation_plan.md` | Detailed 200 GB deployment plan, shared artwork and phased library acceleration |
 | `docs/agent_execution_plan.md` | Model assignments, execution batches and implementation status |
 | `docs/acceptance_criteria.md` | Definition of done |
+| `docs/adr_002_marker_enrichment.md` | Proposed marker architecture and decision gate |
+| `docs/marker_enrichment_implementation.md` | Proposed runtime contract |
+| `docs/marker_provider_and_storage.md` | Provider data, matching and persistence |
+| `docs/marker_enrichment_validation.md` | Proof of concept and acceptance |
+| `docs/marker_enrichment_delivery.md` | Delivery plan and operations |
 | `deploy/media_fallback_design.md` | Optional non Cloudflare media gateway |
 
 ## Development process
@@ -1463,6 +1468,10 @@ Larger responses must either use a streaming parser designed for that route or b
 ## References
 
 Plex PMS API: https://developer.plex.tv/pms/
+
+## Proposed post 1.0 marker exception
+
+[ADR 002](adr_002_marker_enrichment.md) proposes bounded transformation of authorised single-item metadata with proven marker completeness. Current Production 1.0 behaviour remains unchanged. See [implementation contract](marker_enrichment_implementation.md) for route allowlist, cache handling and fallback.
 
 
 ---
@@ -3269,6 +3278,10 @@ Complete load testing, backup restore, retention tests, security review, ARM64 a
 
 Metadata hiding and media array filtering may be investigated only after the enforcement path is stable. Any design must account for cached metadata, play queues, concurrent sessions and every index translation point.
 
+## Proposed post 1.0 marker enrichment
+
+See [ADR 002](adr_002_marker_enrichment.md) and [delivery plan](marker_enrichment_delivery.md). This optional feature requires its own official-client proof of concept before production implementation; existing Alpha through Kappa gates remain unchanged.
+
 
 ---
 
@@ -3898,6 +3911,172 @@ MVP contains Alpha through Epsilon plus a minimal admin UI. It does not require 
 ## Production 1.0 definition
 
 Production 1.0 contains the supported Cloudflare control path, validated media routing for supported clients, owner sync, policy enforcement, user scoped cache, search, admin UI, diagnostics, retention, backups, upgrades and versioned Docker images.
+
+
+---
+
+## Source: `docs/adr_002_marker_enrichment.md`
+
+# ADR 002: Remote marker enrichment
+
+Status: proposed; gated post Production 1.0 extension. Existing ADR 001 and production acceptance remain unchanged.
+
+A remote PMS owner may have only HTTPS/API access. A live experiment on PMS 1.43.6.11212 returned HTTP 400 for an intro marker POST but HTTP 200 for a bookmark, subsequently visible in metadata. This does not establish that undocumented alternatives are impossible; it does establish that we cannot depend on native marker creation. Existing [Plex Sync](https://github.com/TheIntroDB/plex-sync) and [MarkerEditorForPlex](https://github.com/danrahn/MarkerEditorForPlex) write the Plex database.
+
+## Decision
+
+Implement an optional, bounded metadata response enrichment module in Go. [Pseuplex](https://github.com/lufinkey/pseuplex) is architectural inspiration, not a dependency or proof of marker compatibility. No second proxy/runtime, arbitrary plugin execution, origin DB writes, host agent, native marker POST or owner-token substitution. Plex remains authoritative for identity, authorisation, media, native markers and watch state. Synthetic markers are local response overlays, not persistent PMS changes. Clients bypassing Replx receive original data. Custom Server Access URLs may advertise the proxy if owner settings permit; cannot guarantee selection. Retain direct-origin media routing and existing Cloudflare bulk-media restrictions. No entitlement bypass.
+
+Primary source IntroDB.app open snapshots. TheIntroDB.org is distinct; disabled for shared deployments until documented permission for scale, caching and distribution. No uploads. Default OFF.
+
+## Go/no-go
+
+Prove native skip UI and accurate seek using one authorised disposable item and manually verified timestamps, through Plex Web and a target physical client. Capture actual native marker shapes and requested routes. Test intro and final/non-final credits independently; never infer compatibility from HTTP success. Record compliant media routing, bypass, native precedence and watch/next-episode behaviour. If only some clients/types work, restrict support. If none work, stop native-client enrichment. See [validation](marker_enrichment_validation.md). Custom player/browser extension is a separate fallback. Existing origin and security failures retain their semantics; enrichment failures return original authorised metadata.
+
+
+---
+
+## Source: `docs/marker_enrichment_implementation.md`
+
+# Marker enrichment implementation contract
+
+Proposed only. No runtime change in this documentation PR.
+
+## Scope
+
+TV intros and movie/episode credits only. Preserve all native markers, unknown fields, bookmarks, order and final flags. Presence of any native marker of a type suppresses external additions of that type, independently of other types. Native > manually verified local candidate > permitted version-aligned external candidate. Conflict or uncertainty => unchanged. Recaps, previews and commercial markers require separate client evidence; no relabeling.
+
+## Integration
+
+| Component | Work |
+| --- | --- |
+| internal/proxy/proxy.go | Bounded transform before WriteHeader on both origin and cache delivery |
+| internal/sync/items.go, library.go | Reuse existing GUIDs, hierarchy and variants; queue changed items |
+| internal/playback/ | Resolve exact version only where proven |
+| internal/cache/, internal/warmer/ | Retain original responses; apply overlay on delivery |
+| migrations/, internal/database/ | Source generations, matches, jobs and overrides |
+| internal/admin/, web/ | Private settings, coverage and audit |
+| cmd/replx-edge/main.go, internal/config/ | Optional wiring, feature switch and budgets |
+
+New internal/markers package: provider interfaces, importer, matcher, repository, validator, XML/JSON transformer, background worker and metrics. No external network calls during request processing.
+
+## Request flow
+
+Only successful authorised GET /library/metadata/{single ratingKey} with a proven complete native marker response (includeMarkers=1 or observed equivalent). Missing data in a summary is not evidence. Any upstream query amendment must be validated and represented in cache keys. HEAD, conditional/range requests, errors, partial responses, browse/search lists, media, artwork, state mutations and unknown routes bypass. Do not modify play queues or decisions unless actual client traces demonstrate need and the ADR is extended.
+
+1. Preserve requesting user's origin token and existing authorisation, policy and media guards.
+2. Read original response from origin or authorised user-scoped cache. The owner index is internal lookup only.
+3. Before committing headers, inspect exact item/variant/representation. Cap decoded candidate body at 8 MiB or less, bound parsing depth, work and time. Oversize bodies bypass with prefix replay and remaining stream, never unbounded allocation. Unsupported encoding or malformed body returns unchanged.
+4. Lookup immutable prevalidated local match keyed by server, item, variant/part fingerprint and source generation. Timeout, stale or ambiguity => original response.
+5. Merge absent types only. Preserve unknown XML/JSON fields with token-aware or tested lossless semantic transformation. Learn exact native shape from captured fixtures. Synthetic IDs only if proven necessary, stable and collision-free, never forwarded to mutation routes.
+6. Recalculate Content-Length; remove/recompute stale encoding, ETag, Last-Modified and integrity headers. Preserve requested representation. Enriched HTTP responses no-store initially; retain existing CDN no-store/CORS. Bypass preserves original bytes and headers.
+
+Current proxy writes headers before copyBody (streams and tees cache); prepare bounded response before that boundary. serveCache must also transform after grant and generation checks. Store only raw origin metadata; warmer stays raw. Do not reuse raw cache keys for transformed bytes. If enriched cache introduced later, include user, origin and marker generation, representation, request variation, client and settings. Reconcile native marker changes with short freshness TTL or verified invalidation. Native priority applies to latest complete origin response, not instantaneous origin changes. OFF bypasses even warm cache.
+
+## Timing and proposed configuration
+
+Integer milliseconds, 0 <= start < end <= selected runtime. Reject overflow, invalid/overlapping segments, uncertain release and final flags. Never scale time across editions or skip post-credit content based solely on runtime. Equal duration is not proof of same cut. Multiple versions/parts bypass unless exact timeline is proven.
+
+Proposed (not implemented) settings: REPLX_EDGE_MARKERS_ENABLED=false; REPLX_EDGE_MARKERS_MODE=off (off/audit/active); REPLX_EDGE_MARKERS_MAX_BODY_BYTES=8388608; REPLX_EDGE_MARKERS_PROVIDER_INTRODB_ENABLED=false; REPLX_EDGE_MARKERS_PROVIDER_THEINTRODB_ENABLED=false; REPLX_EDGE_MARKERS_REFRESH_INTERVAL=24h; REPLX_EDGE_MARKERS_MAX_LOOKUP_MS=5; REPLX_EDGE_MARKERS_MAX_STALE=72h. Active requires client/version/type allowlist and successful P0. Audit never rewrites. Atomic kill switch, private admin only. Metrics replx_edge_marker_* for outcome, transform time, bytes, backlog and generation age; no user IDs, item keys or credentials in labels. Redacted traces only.
+
+
+---
+
+## Source: `docs/marker_provider_and_storage.md`
+
+# Providers, storage and matching
+
+## Source contracts
+
+[IntroDB.app](https://introdb.app/) offers open data under ODbL; see [open data documentation](https://api.introdb.app/open-data/). Validate live manifest, export fields, segment vocabulary, licence and attribution before implementation. Snapshot identity/offset/confidence does not itself establish exact edition; runtime evidence may be absent. Keep source and derived records separable, honour attribution and applicable share-alike obligations. No API scraping.
+
+[TheIntroDB.org](https://theintrodb.org/) is distinct. Review current API terms, especially shared library use, caching, quota and distribution; obtain permission before enabling for multiple users. No restricted records in distributable datasets. No third-party calls in playback path, no credentials or library inventory uploads. Adapter carries source version, identity and numbering scheme, segment, interval, evidence, runtime/edition where supplied, update time and explicit absence. Unknown is not no-segment.
+
+## Ingestion
+
+Fetch official manifest and compressed snapshot over TLS from allowlisted host; verify documented hashes and sizes where provided, bound compressed/decompressed size and rows, validate schema, intervals and duplicates. Stream into staged generation using batched DB writes; atomically activate only after validation and index creation. Failed/truncated download retains last good generation. Keep previous generation for rollback; stale beyond configured limit => raw PMS. Daily refresh with jitter; Retry-After and backoff; no quota bypass. Unexpected shrinkage requires review.
+
+## Logical PostgreSQL contract
+
+| Relation | Required fields |
+| --- | --- |
+| marker_provider_generation | provider, generation ID, manifest hash, imported/source timestamps, licence, count, state |
+| marker_provider_segment | generation FK, namespace/ID, movie flag, season/episode/order, type, ordinal, start/end, confidence, submissions, runtime/edition, provenance |
+| marker_provider_absence | generation, identity/order/type, explicit absence evidence |
+| marker_match | server/item/variant/part key, generation, type, status, candidate FK, source fingerprint, reason, matcher version |
+| marker_override | exact item/version/type, verified interval or suppress, audit ref, revision, expiry |
+| marker_job | server, job kind, cursor, generation, lease, status, attempt, retry and progress |
+
+Follow existing migration conventions and FKs. Index identity/type/generation and match key. Immutable generations, batched joins, bounded retention; Valkey optional local result cache, PostgreSQL authoritative. Reuse library_items, item_guids, media_variants, media_parts. Prune only local records for deleted/rematched items. No duplicated full library.
+
+## Matching and scale
+
+Movies: exact external identifier, media type and edition evidence. Episodes: provider-defined show ID plus season/episode/order or supported episode ID; resolve parent/grandparent GUIDs, reject ambiguous specials/order, title-only matches and remakes. Validate selected stable media/part IDs, duration and revision. Confidence in timing is not confidence in edition. Snapshot without version evidence defaults audit-only unless independently aligned or manually verified. Single-part/single-version and runtime agreement are necessary checks but not sufficient proof. No linear scaling or combining sources' unrelated starts/ends. Thresholds documented per provider; conflict suppresses. Explicit absence applies only to provider/type and never native data.
+
+Match states: pending, native_present, missing_source, explicit_absence, ambiguous_identity, ambiguous_version, conflict, invalid_interval, eligible, suppressed, stale. Re-evaluate on source generation, item/version change, settings, overrides and matcher revision. Negative caching tied to generation. Incremental jobs, restart-safe cursors, bounded batches, prioritise changed identities without blocking foreground. Full benchmark existing 100k movies, 25k shows, 500k episodes. Distinguish shows from episodes in coverage. No GPU or media downloads.
+
+
+---
+
+## Source: `docs/marker_enrichment_validation.md`
+
+# Marker enrichment validation and P0 runbook
+
+No live compatibility established.
+
+Deploy private test Replx, verify current baseline and ADR 001 routing. Choose authorised disposable media and actual verified timings; capture native intro/credits fixtures with redaction. Inspect actual route/query and XML/JSON, native flags/IDs, markers in queues and decisions. Use one test rating key and one test client, hardcoded overlay only; no providers before P0.
+
+| Case | Evidence |
+| --- | --- |
+| Control | Direct origin missing marker and Replx OFF match |
+| Intro | Native skip button, correct seek and no broken autoplay |
+| Credits | Correct skip, final/non-final semantics, preserve post-credit scenes |
+| Native | No duplicate or alteration of native marker |
+| Routing | Metadata via Replx and media via compliant validated path |
+| Bypass | Direct PMS unchanged, record discovery selection |
+| Access | Restricted second user cannot see denied item |
+| Kill switch | Raw baseline immediately restored, warm cache included |
+
+Test Web then Apple TV/physical target. Repeat cold/warm, direct play, supported transcode, resume and autoplay-next. Record exact client/PMS build, protocol, selected variant, requested paths, button and actual seek, redacted traces and PASS/FAIL/NOT TESTED per type. Compare direct PMS before/after. If no compliant working route, stop. Never bypass entitlement or certificate checks.
+
+## Automated coverage
+
+Golden XML/JSON fixtures with unknown fields, native/bookmarks/missing markers, invalid ranges, overflow, duplicate IDs, ambiguous versions, final flags, multipart and episode order. Fuzz parsers; cap resource use. Integration tests for user isolation, denied requests, raw cache hit/miss and warmer equivalence, generation updates, native precedence, stale fallback, kill switch, gzip, oversized/partial body, conditional requests and cancellation. Import tests for corrupt snapshots, atomic generation, concurrent readers, rollback, restart, rate limiting, retention and permissions. Prove no provider network request in hot path. Existing policy, routing, cache, watch-state and media guards must pass.
+
+## Performance and release
+
+Baseline OFF then AUDIT/ACTIVE on reference 2 vCPU/4 GiB and existing synthetic corpus. Existing overall p95 warm <15 ms and uncached overhead <10 ms remain authoritative; proposed added local match+transform p95 <=5 ms, p99 <=15 ms, lookup p95 <=1 ms. Measure rather than assert. Report CPU, allocation, RSS, throughput, DB load, queue lag and body sizes (1 KiB to oversize), p50/p95/p99 under concurrency. Preserve streaming on other routes; no extra proxy media traffic. Return raw if budget exceeded.
+
+Test Web, Apple TV, iOS/iPadOS, Android TV, Android, LG webOS, Samsung Tizen and desktop where available. Untested clients OFF; do not advertise universal support. Release only after P0 sign-off, provider licence review, regression/scale/security gates, migration and rollback tests, kill switch and published client/version/type support. Opt-in experimental first. No native PMS persistence promised.
+
+
+---
+
+## Source: `docs/marker_enrichment_delivery.md`
+
+# Marker enrichment delivery and operations
+
+Separate post 1.0 gated extension, no implementation in this PR.
+
+| Work | Dependency | Exit gate |
+| --- | --- | --- |
+| M0 baseline/private deployment | Existing routing spike | Real client baseline, compliant media path |
+| M1 hardcoded single-item P0 | M0 | Native skip UI/seek in Web and physical client; stop on failure |
+| M2 bounded transform/interface | M1 go | XML/JSON fixtures, fuzz, fail-safe fallback |
+| M3 open snapshot and migrations | M1 go | Import, atomic activation, licence, rollback |
+| M4 batch version matching | M3 | Strict identity and version evidence; negative caching |
+| M5 proxy/cache/warmer wiring | M2/M4 | Auth isolation, native precedence, generation tests |
+| M6 private admin and metrics | M5 | Audit, coverage, kill switch, operator documentation |
+| M7 client/scale/security release | M6 | Validation acceptance, version matrix |
+| M8 optional second provider | M7 + permission | Approved terms and tested adapter |
+
+Do not implement full feature before M1. M2/M3 may parallelise after agreement on contract. Use small reviewed PRs.
+
+Private authenticated admin API: paginated match/status/coverage, refresh/rematch jobs, settings, verified override/suppression, generation rollback. Existing CSRF, audit, rate limits and single-flight job controls. No public endpoints or secret export. Dashboard separates actual native coverage, external candidates, ambiguous/stale/no data, served enrichment and successful validated client combinations; movies/shows/episodes have separate denominators. Per-item source, timing, variant evidence and reason. Manual overrides expire/review on replacement and never override native markers.
+
+Deploy existing services only. No PMS volume/agent or extra public port. Backup and apply additive migration; OFF initially, import, audit and inspect coverage, activate one validated client/type then expand. Daily refresh with jitter, bounded disk/DB quotas, pause during heavy sync. On failure disable feature/provider/client, retire generation, restore previous good snapshot, preserve original playback. Export redacted traces only. No token in logs or reports. Test restore with encrypted credentials handled by existing backup process.
+
+Out of scope: permanent PMS insertion, fake identity, arbitrary plugin execution, auto-skip without user interaction, unsupported segment types, Cloudflare media proxying, bypass of client restrictions, uploads, title-only matching and universal coverage. Further Pseuplex-style modules require their own ADR.
 
 
 ---

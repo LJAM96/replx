@@ -147,6 +147,11 @@ The files under `docs/` and `deploy/` are canonical source documents.
 | `docs/bounded_cache_implementation_plan.md` | Detailed 200 GB deployment plan, shared artwork and phased library acceleration |
 | `docs/agent_execution_plan.md` | Model assignments, execution batches and implementation status |
 | `docs/acceptance_criteria.md` | Definition of done |
+| `docs/adr_002_marker_enrichment.md` | Proposed marker architecture and decision gate |
+| `docs/marker_enrichment_implementation.md` | Proposed runtime contract |
+| `docs/marker_provider_and_storage.md` | Provider data, matching and persistence |
+| `docs/marker_enrichment_validation.md` | Proof of concept and acceptance |
+| `docs/marker_enrichment_delivery.md` | Delivery plan and operations |
 | `deploy/media_fallback_design.md` | Optional non Cloudflare media gateway |
 
 ## Development process

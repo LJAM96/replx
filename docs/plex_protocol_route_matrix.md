@@ -124,3 +124,7 @@ Larger responses must either use a streaming parser designed for that route or b
 ## References
 
 Plex PMS API: https://developer.plex.tv/pms/
+
+## Proposed post 1.0 marker exception
+
+[ADR 002](adr_002_marker_enrichment.md) proposes bounded transformation of authorised single-item metadata with proven marker completeness. Current Production 1.0 behaviour remains unchanged. See [implementation contract](marker_enrichment_implementation.md) for route allowlist, cache handling and fallback.

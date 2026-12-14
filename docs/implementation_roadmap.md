@@ -80,3 +80,7 @@ Complete load testing, backup restore, retention tests, security review, ARM64 a
 ## Post 1.0 experiment
 
 Metadata hiding and media array filtering may be investigated only after the enforcement path is stable. Any design must account for cached metadata, play queues, concurrent sessions and every index translation point.
+
+## Proposed post 1.0 marker enrichment
+
+See [ADR 002](adr_002_marker_enrichment.md) and [delivery plan](marker_enrichment_delivery.md). This optional feature requires its own official-client proof of concept before production implementation; existing Alpha through Kappa gates remain unchanged.
