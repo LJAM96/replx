@@ -39,6 +39,7 @@ order = [
     'docs/marker_provider_and_storage.md',
     'docs/marker_enrichment_validation.md',
     'docs/marker_enrichment_delivery.md',
+    'docs/marker_enrichment_poc.md',
     'deploy/media_fallback_design.md',
     'deploy/compose.yml',
     'deploy/.env.example',

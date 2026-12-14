@@ -45,7 +45,7 @@ func TestNormalizeDynamicRange(t *testing.T) {
 }
 
 func TestParseItemsPage(t *testing.T) {
-	raw := `{"MediaContainer":{"size":2,"totalSize":2,"offset":0,"Metadata":[
+	raw := `{"MediaContainer":{"size":5,"totalSize":5,"offset":0,"Metadata":[
 		{"ratingKey":"1001","key":"/library/metadata/1001","type":"movie","title":"Fixture Film","titleSort":"Fixture Film","year":2024,
 		 "duration":5400000,"thumb":"/t/1","art":"/a/1","addedAt":1700000000,"updatedAt":1700000100,
 		 "Guid":[{"id":"imdb://tt1234567"},{"id":"tmdb://98765"}],
@@ -58,14 +58,28 @@ func TestParseItemsPage(t *testing.T) {
 			 "videoResolution":"1080","dynamicRange":"SDR","audioCodec":"aac","audioChannels":2,
 			 "Part":[{"id":102,"key":"/library/parts/102/file.mp4"}]}
 		 ]},
-		{"ratingKey":"1002","type":"movie","title":"Bare Entry"}
+		{"ratingKey":"1002","type":"movie","title":"Bare Entry"},
+		{"ratingKey":"1003","type":"movie","title":"Scalar Guid","guid":"plex://movie/abc123"},
+		{"ratingKey":"1004","type":"movie","title":"Scalar Then Array","guid":"plex://movie/xyz","Guid":[{"id":"imdb://tt999","Guid":"ignored"}]},
+		{"ratingKey":"1005","type":"movie","title":"Array Then Scalar","Guid":[{"id":"imdb://tt888"}],"guid":"plex://movie/xyz"}
 	]}}`
 	items, total, err := parseItemsPage([]byte(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if total != 2 || len(items) != 2 {
+	if total != 5 || len(items) != 5 {
 		t.Fatalf("total=%d items=%d", total, len(items))
+	}
+	// Newer PMS builds put a scalar "guid" on section listings; it must
+	// not fail the page parse (folded field matching).
+	if len(items[2].Guid) != 1 || items[2].Guid[0].ID != "plex://movie/abc123" {
+		t.Fatalf("scalar guid: %+v", items[2].Guid)
+	}
+	if len(items[3].Guid) != 1 || items[3].Guid[0].ID != "imdb://tt999" {
+		t.Fatalf("array-after-scalar guid: %+v", items[3].Guid)
+	}
+	if len(items[4].Guid) != 2 {
+		t.Fatalf("scalar-after-array must append, got %+v", items[4].Guid)
 	}
 	m := items[0]
 	if m.Title != "Fixture Film" || m.Year == nil || *m.Year != 2024 {

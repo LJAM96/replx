@@ -39,6 +39,7 @@ type Registry struct {
 	eventstream       int64
 	diagnosticsActive int64
 	activeSessions    int64
+	markerOutcomes    map[string]int64
 }
 
 // ObserveHTTP records one control-plane response by route class and status.
@@ -157,6 +158,21 @@ func (r *Registry) IncPolicyRejection() {
 	r.policyRejections++
 }
 
+// IncMarkerOutcome counts one marker-enrichment decision by outcome
+// (enriched, audit_would_enrich, native_present, ...). Outcome labels
+// are the bounded set from internal/markers; never pass user or item ids.
+func (r *Registry) IncMarkerOutcome(outcome string) {
+	if outcome == "" {
+		outcome = "unknown"
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.markerOutcomes == nil {
+		r.markerOutcomes = map[string]int64{}
+	}
+	r.markerOutcomes[outcome]++
+}
+
 // SetEventstreamConnected tracks PMS event stream state (1 connected, 0 down).
 func (r *Registry) SetEventstreamConnected(v int64) {
 	r.mu.Lock()
@@ -198,6 +214,7 @@ type Snapshot struct {
 	EventstreamConnected int64
 	DiagnosticsActive    int64
 	ActiveSessions       int64
+	MarkerOutcomes       map[string]int64
 }
 
 // Snapshot copies current counters.
@@ -208,6 +225,7 @@ func (r *Registry) Snapshot() Snapshot {
 		ReqTotal:             map[string]int64{},
 		ReqDurCount:          map[string]int64{},
 		MediaFailure:         map[string]int64{},
+		MarkerOutcomes:       map[string]int64{},
 		OriginTotal:          r.originTotal,
 		OriginErrors:         r.originErr,
 		MediaRedirect:        r.mediaRedirect,
@@ -232,6 +250,9 @@ func (r *Registry) Snapshot() Snapshot {
 	}
 	for k, v := range r.mediaFailure {
 		out.MediaFailure[k] = v
+	}
+	for k, v := range r.markerOutcomes {
+		out.MarkerOutcomes[k] = v
 	}
 	return out
 }
@@ -314,6 +335,16 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 		DiagnosticsActive, DiagnosticsActive, DiagnosticsActive, r.diagnosticsActive)
 	fmt.Fprintf(w, "# HELP %s Open playback sessions.\n# TYPE %s gauge\n%s %d\n",
 		ActivePlaybackSessions, ActivePlaybackSessions, ActivePlaybackSessions, r.activeSessions)
+	mkeys := make([]string, 0, len(r.markerOutcomes))
+	for k := range r.markerOutcomes {
+		mkeys = append(mkeys, k)
+	}
+	sort.Strings(mkeys)
+	var markerSamples string
+	for _, k := range mkeys {
+		markerSamples += fmt.Sprintf("%s{outcome=%q} %d\n", MarkerOutcomesTotal, k, r.markerOutcomes[k])
+	}
+	write(MarkerOutcomesTotal, "Marker enrichment outcomes by decision (ADR 002).", "counter", markerSamples)
 	// Cache size gauges are best-effort: Valkey INFO is not scraped here,
 	// so expose zero with documentation until Kappa wires size probing.
 	fmt.Fprintf(w, "# HELP %s Cached entries (wired in Kappa).\n# TYPE %s gauge\n%s 0\n",

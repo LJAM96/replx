@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,7 @@ import (
 	"github.com/LJAM96/replx/internal/gateway"
 	"github.com/LJAM96/replx/internal/identity"
 	"github.com/LJAM96/replx/internal/logging"
+	"github.com/LJAM96/replx/internal/markers"
 	"github.com/LJAM96/replx/internal/metrics"
 	"github.com/LJAM96/replx/internal/origin"
 	"github.com/LJAM96/replx/internal/playback"
@@ -71,6 +73,15 @@ var hopByHop = map[string]bool{
 // Nil disables spike routing and keeps fail-closed behaviour.
 type SpikeResolver interface {
 	Resolve(r *http.Request, ctx spike.ResolveContext) (location string, ok bool)
+}
+
+// MarkerEnricher overlays synthetic intro/credits markers onto one
+// authorised single-item metadata response (ADR 002 POC). Nil disables
+// enrichment entirely, including for warm cache entries. Bodies handed
+// to Transform are already capped by the proxy; implementations fail
+// safe by returning the input unchanged.
+type MarkerEnricher interface {
+	Transform(ctx context.Context, ratingKey, contentType string, body []byte) markers.Result
 }
 
 // PlaybackEngine enforces policy at negotiation and session boundaries.
@@ -137,6 +148,14 @@ type Options struct {
 	SearchDB    database.DBTX
 	Generations cache.GenerationStore
 	Grants      *identity.ResourceGrants
+	// Markers, when non-nil, enables the ADR 002 overlay on eligible
+	// metadata responses. The cache always stores raw origin bytes;
+	// enrichment is applied on delivery in both paths.
+	Markers MarkerEnricher
+	// MarkersMaxBodyBytes caps decoded candidate bodies for the
+	// marker path (default markers.DefaultMaxBodyBytes). Oversize
+	// bodies stream through untouched.
+	MarkersMaxBodyBytes int
 }
 
 // Handler proxies Plex requests to the origin PMS.
@@ -159,9 +178,11 @@ type Handler struct {
 	// partPolicy is the playback boundary hook; see Options.PartPolicy.
 	partPolicy func(r *http.Request, partID, sessionID string) (string, bool, string)
 	// gens implements namespace cache invalidation; see cache.Generations.
-	gens        cache.GenerationStore
-	grants      *identity.ResourceGrants
-	cacheBroken atomic.Bool
+	gens           cache.GenerationStore
+	grants         *identity.ResourceGrants
+	markers        MarkerEnricher
+	markersMaxBody int
+	cacheBroken    atomic.Bool
 	// flightMu guards in-flight cacheable origin fetches for stampede
 	// control: one request refreshes an expired object while concurrent
 	// requests for the same key wait bounded for the cache to populate.
@@ -210,11 +231,16 @@ func New(opts Options) (*Handler, error) {
 	if grants == nil {
 		grants = identity.NewResourceGrants()
 	}
+	markersMaxBody := opts.MarkersMaxBodyBytes
+	if opts.Markers != nil && (markersMaxBody <= 0 || markersMaxBody > markers.DefaultMaxBodyBytes) {
+		markersMaxBody = markers.DefaultMaxBodyBytes
+	}
 	return &Handler{origin: base, mode: opts.IngressMode, log: opts.Logger, secret: opts.Secret,
 		metrics: opts.Metrics, capture: opts.Capture, cache: opts.Cache, warmer: opts.Warmer,
 		playback: opts.Playback, artwork: opts.Artwork, identity: opts.Identity,
 		client: client, spike: opts.Spike, mediaFallback: fallback, searchDB: opts.SearchDB,
-		partPolicy: opts.PartPolicy, gens: gens, grants: grants}, nil
+		partPolicy: opts.PartPolicy, gens: gens, grants: grants,
+		markers: opts.Markers, markersMaxBody: markersMaxBody}, nil
 }
 
 // obs is the per-request Beta observability identity: fingerprinted user,
@@ -356,6 +382,27 @@ func (h *Handler) serveCache(w http.ResponseWriter, r *http.Request, id string, 
 		h.metrics.IncCacheHit()
 		h.metrics.ObserveHTTP("control", entry.Status, time.Since(start))
 	}
+	// Marker overlay applies on delivery after grant and generation
+	// checks. The stored entry stays raw; OFF (no enricher) bypasses
+	// even a warm entry.
+	displayBody := entry.Body
+	markerOutcome := ""
+	changed := false
+	if ratingKey, ok := h.markerEligible(r); ok && entry.Status == http.StatusOK {
+		if len(entry.Body) > h.markersMaxBody {
+			markerOutcome = markers.OutcomeBypassOversize
+			if h.metrics != nil {
+				h.metrics.IncMarkerOutcome(markerOutcome)
+			}
+		} else {
+			res := h.applyMarkers(r.Context(), ratingKey, entry.ContentType, entry.Body)
+			markerOutcome = res.Outcome
+			if res.Changed {
+				displayBody = res.Body
+				changed = true
+			}
+		}
+	}
 	w.Header().Set(RequestIDHeader, id)
 	w.Header().Set(CacheHeader, "hit")
 	// Cloudflare edge cache stays disabled for Plex API routes in 1.0:
@@ -368,9 +415,16 @@ func (h *Handler) serveCache(w http.ResponseWriter, r *http.Request, id string, 
 	for k, v := range entry.Headers {
 		w.Header().Set(k, v)
 	}
+	if changed {
+		fixEnrichedHeaders(w.Header(), len(displayBody))
+	}
 	w.WriteHeader(entry.Status)
-	_, _ = w.Write(entry.Body)
-	h.emit(r, id, *o, "control", entry.Status, start, map[string]any{"bodyBytes": len(entry.Body)})
+	_, _ = w.Write(displayBody)
+	fields := map[string]any{"bodyBytes": len(displayBody)}
+	if markerOutcome != "" {
+		fields["markers"] = markerOutcome
+	}
+	h.emit(r, id, *o, "control", entry.Status, start, fields)
 	return true
 }
 
@@ -1016,6 +1070,15 @@ func (h *Handler) proxy(w http.ResponseWriter, r *http.Request, id string, o obs
 		return
 	}
 
+	// ADR 002 marker overlay: eligible single-item metadata is read
+	// bounded BEFORE headers commit so enrichment can rewrite the
+	// body. Everything else keeps the streaming path untouched.
+	if ratingKey, ok := h.markerEligible(r); ok && resp.StatusCode == http.StatusOK &&
+		markerRepresentation(resp.Header) {
+		h.proxyMarkerCandidate(w, r, id, o, routeClass, start, resp, ratingKey)
+		return
+	}
+
 	copyHeaders(w.Header(), resp.Header)
 	w.Header().Set(RequestIDHeader, id)
 	if routeClass == "control" {
@@ -1054,9 +1117,17 @@ func (h *Handler) copyBody(w http.ResponseWriter, r *http.Request, o obs, resp *
 		rest, _ := io.Copy(w, resp.Body)
 		return n + rest
 	}
-	body := buf.Bytes()
+	h.storeCacheEntry(r, o, resp, buf.Bytes())
+	return n
+}
+
+// storeCacheEntry persists a complete raw origin body under the
+// request's user-scoped key. Callers own the admission checks (status,
+// storable headers, size cap); generation freshness is rechecked here
+// so a write acknowledged mid-fill retires the read.
+func (h *Handler) storeCacheEntry(r *http.Request, o obs, resp *http.Response, body []byte) {
 	if h.cacheBroken.Load() || !h.currentCacheGeneration(r, o) {
-		return n
+		return
 	}
 	stored := false
 	if err := h.cache.Set(r.Context(), o.cacheKey, cache.Entry{
@@ -1081,7 +1152,108 @@ func (h *Handler) copyBody(w http.ResponseWriter, r *http.Request, o obs, resp *
 			TTL:      o.cacheTTL,
 		}, trace.ExtractToken(r))
 	}
-	return n
+}
+
+// markerEligible gates the ADR 002 overlay: an enricher must be wired
+// and the request must be a complete-marker-view single-item GET.
+func (h *Handler) markerEligible(r *http.Request) (string, bool) {
+	if h.markers == nil {
+		return "", false
+	}
+	return markers.Eligible(r)
+}
+
+// applyMarkers runs the overlay and records its bounded outcome label.
+func (h *Handler) applyMarkers(ctx context.Context, ratingKey, contentType string, body []byte) markers.Result {
+	res := h.markers.Transform(ctx, ratingKey, contentType, body)
+	if h.metrics != nil {
+		h.metrics.IncMarkerOutcome(res.Outcome)
+	}
+	return res
+}
+
+// markerRepresentation reports whether the origin response is a
+// candidate: identity-encoded XML/JSON (an absent Content-Type is
+// sniffed later by the transformer). Compressed bodies bypass so the
+// client keeps the exact origin bytes.
+func markerRepresentation(h http.Header) bool {
+	if ce := strings.TrimSpace(strings.ToLower(h.Get("Content-Encoding"))); ce != "" && ce != "identity" {
+		return false
+	}
+	ct := strings.ToLower(h.Get("Content-Type"))
+	return ct == "" || strings.Contains(ct, "xml") || strings.Contains(ct, "json")
+}
+
+// fixEnrichedHeaders rewrites validators for a transformed body:
+// length is recomputed, stale validators/encoding are dropped, and
+// enriched responses are no-store (ADR 002 initial rule).
+func fixEnrichedHeaders(h http.Header, bodyLen int) {
+	h.Del("ETag")
+	h.Del("Last-Modified")
+	h.Del("Content-Encoding")
+	h.Set("Content-Length", strconv.Itoa(bodyLen))
+	h.Set("Cache-Control", "no-store")
+}
+
+// proxyMarkerCandidate serves one eligible metadata response: bounded
+// read, optional overlay, raw cache store, headers last. Oversize or
+// unreadable bodies replay the prefix and stream the remainder
+// untouched with original headers; they are not cached on this path.
+func (h *Handler) proxyMarkerCandidate(w http.ResponseWriter, r *http.Request, id string, o obs, routeClass string, start time.Time, resp *http.Response, ratingKey string) {
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(h.markersMaxBody)+1))
+	if readErr != nil || len(raw) > h.markersMaxBody {
+		outcome := markers.OutcomeBypassOversize
+		if readErr != nil {
+			outcome = markers.OutcomeBypassReadError
+		}
+		if h.metrics != nil {
+			h.metrics.IncMarkerOutcome(outcome)
+		}
+		copyHeaders(w.Header(), resp.Header)
+		w.Header().Set(RequestIDHeader, id)
+		if routeClass == "control" {
+			w.Header().Set(CacheHeader, o.cacheState)
+			w.Header().Set("CDN-Cache-Control", "no-store")
+			w.Header().Set("Cloudflare-CDN-Cache-Control", "no-store")
+		}
+		w.WriteHeader(resp.StatusCode)
+		n, _ := w.Write(raw)
+		rest, _ := io.Copy(w, resp.Body)
+		if h.metrics != nil {
+			h.metrics.ObserveHTTP(routeClass, resp.StatusCode, time.Since(start))
+		}
+		h.emit(r, id, o, routeClass, resp.StatusCode, start, map[string]any{
+			"bodyBytes": int64(n) + rest, "markers": outcome})
+		return
+	}
+
+	res := h.applyMarkers(r.Context(), ratingKey, resp.Header.Get("Content-Type"), raw)
+	display := raw
+	if res.Changed {
+		display = res.Body
+	}
+	// Only raw origin bytes enter the cache, under the ordinary key;
+	// the overlay is re-applied per delivery. Warmer stays raw too.
+	if o.cacheable && cache.StorableResponse(resp.Header) && len(raw) <= cache.MaxEntryBytes {
+		h.storeCacheEntry(r, o, resp, raw)
+	}
+	copyHeaders(w.Header(), resp.Header)
+	w.Header().Set(RequestIDHeader, id)
+	if routeClass == "control" {
+		w.Header().Set(CacheHeader, o.cacheState)
+		w.Header().Set("CDN-Cache-Control", "no-store")
+		w.Header().Set("Cloudflare-CDN-Cache-Control", "no-store")
+	}
+	if res.Changed {
+		fixEnrichedHeaders(w.Header(), len(display))
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(display)
+	if h.metrics != nil {
+		h.metrics.ObserveHTTP(routeClass, resp.StatusCode, time.Since(start))
+	}
+	h.emit(r, id, o, routeClass, resp.StatusCode, start, map[string]any{
+		"bodyBytes": len(display), "markers": res.Outcome})
 }
 
 func (h *Handler) writeBadGateway(w http.ResponseWriter, r *http.Request, id string, o obs, routeClass string, start time.Time) {

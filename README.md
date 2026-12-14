@@ -152,6 +152,7 @@ The files under `docs/` and `deploy/` are canonical source documents.
 | `docs/marker_provider_and_storage.md` | Provider data, matching and persistence |
 | `docs/marker_enrichment_validation.md` | Proof of concept and acceptance |
 | `docs/marker_enrichment_delivery.md` | Delivery plan and operations |
+| `docs/marker_enrichment_poc.md` | M1 proof-of-concept runbook (hardcoded overlay, default off) |
 | `deploy/media_fallback_design.md` | Optional non Cloudflare media gateway |
 
 ## Development process

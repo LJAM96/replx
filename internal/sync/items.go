@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,56 @@ import (
 // missing data stores NULL rather than inventing values.
 type guidJSON struct {
 	ID string `json:"id"`
+}
+
+// guidListJSON tolerates the three Guid encodings PMS builds emit:
+// an array of {id} objects (includeGuids responses), a single such
+// object, or the bare scalar "guid" string newer builds put on every
+// section-listing item. Go's case-insensitive field matching folds
+// "guid" onto this field, so a plain []guidJSON fails the whole page
+// parse on scalar payloads. A scalar APPENDS to any array already
+// decoded (both keys present) instead of replacing it; arrays and
+// objects replace, matching last-value-wins for repeated keys.
+type guidListJSON []guidJSON
+
+func (g *guidListJSON) UnmarshalJSON(data []byte) error {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || string(data) == "null" {
+		*g = nil
+		return nil
+	}
+	switch data[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		if s == "" {
+			return nil
+		}
+		for _, existing := range *g {
+			if existing.ID == s {
+				return nil
+			}
+		}
+		*g = append(*g, guidJSON{ID: s})
+		return nil
+	case '[':
+		var arr []guidJSON
+		if err := json.Unmarshal(data, &arr); err != nil {
+			return err
+		}
+		*g = arr
+		return nil
+	case '{':
+		var one guidJSON
+		if err := json.Unmarshal(data, &one); err != nil {
+			return err
+		}
+		*g = []guidJSON{one}
+		return nil
+	}
+	return fmt.Errorf("sync: unexpected Guid encoding %q", data)
 }
 
 type streamJSON struct {
@@ -55,22 +106,22 @@ type mediaJSON struct {
 }
 
 type itemJSON struct {
-	RatingKey            string      `json:"ratingKey"`
-	Key                  string      `json:"key"`
-	Type                 string      `json:"type"`
-	Title                string      `json:"title"`
-	TitleSort            string      `json:"titleSort"`
-	OriginalTitle        string      `json:"originalTitle"`
-	Year                 *int        `json:"year"`
-	ParentRatingKey      string      `json:"parentRatingKey"`
-	GrandparentRatingKey string      `json:"grandparentRatingKey"`
-	Duration             *int64      `json:"duration"`
-	Thumb                string      `json:"thumb"`
-	Art                  string      `json:"art"`
-	AddedAt              *int64      `json:"addedAt"`
-	UpdatedAt            *int64      `json:"updatedAt"`
-	Guid                 []guidJSON  `json:"Guid"`
-	Media                []mediaJSON `json:"Media"`
+	RatingKey            string       `json:"ratingKey"`
+	Key                  string       `json:"key"`
+	Type                 string       `json:"type"`
+	Title                string       `json:"title"`
+	TitleSort            string       `json:"titleSort"`
+	OriginalTitle        string       `json:"originalTitle"`
+	Year                 *int         `json:"year"`
+	ParentRatingKey      string       `json:"parentRatingKey"`
+	GrandparentRatingKey string       `json:"grandparentRatingKey"`
+	Duration             *int64       `json:"duration"`
+	Thumb                string       `json:"thumb"`
+	Art                  string       `json:"art"`
+	AddedAt              *int64       `json:"addedAt"`
+	UpdatedAt            *int64       `json:"updatedAt"`
+	Guid                 guidListJSON `json:"Guid"`
+	Media                []mediaJSON  `json:"Media"`
 }
 
 type itemsPage struct {
